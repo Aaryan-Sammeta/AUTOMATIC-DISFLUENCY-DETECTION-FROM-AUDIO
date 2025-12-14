@@ -4,6 +4,8 @@ import argparse
 import logging
 import numpy as np
 import pandas as pd
+import subprocess
+import tempfile
 
 import torch, torchaudio
 
@@ -18,12 +20,92 @@ from models import AcousticModel, MultimodalModel
 
 labels = ['FP', 'RP', 'RV', 'RS', 'PW']
 
+# Global variable to store converted wav path for cleanup
+_temp_wav_file = None
+
+def convert_to_wav(audio_file):
+    """
+    Convert any audio format to WAV using ffmpeg.
+    Returns path to WAV file (either original if already WAV, or temp converted file).
+    """
+    global _temp_wav_file
+    
+    # Check if already a WAV file that torchaudio can handle
+    if audio_file.lower().endswith('.wav'):
+        try:
+            torchaudio.info(audio_file)
+            return audio_file  # Already valid WAV
+        except:
+            pass  # Need to convert
+    
+    # Convert to WAV using ffmpeg
+    fd, temp_wav = tempfile.mkstemp(suffix='.wav')
+    os.close(fd)
+    
+    try:
+        command = ['ffmpeg', '-i', audio_file, '-ar', '16000', '-ac', '1', '-y', temp_wav]
+        subprocess.run(command, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        _temp_wav_file = temp_wav
+        print(f"Converted {audio_file} to WAV format")
+        return temp_wav
+    except Exception as e:
+        if os.path.exists(temp_wav):
+            os.remove(temp_wav)
+        raise Exception(f"Failed to convert audio: {e}. Ensure ffmpeg is installed.")
+
+def cleanup_temp_wav():
+    """Clean up any temporary WAV file created during conversion."""
+    global _temp_wav_file
+    if _temp_wav_file and os.path.exists(_temp_wav_file):
+        os.remove(_temp_wav_file)
+        _temp_wav_file = None
+
+def load_and_resample_16k(audio_file):
+    """
+    Loads audio file and resamples to 16kHz.
+    Tries direct loading first, then falls back to ffmpeg conversion for robustness (e.g. MP3s).
+    Returns: 1D tensor (channels merged) at 16kHz on CPU.
+    """
+    try:
+        # Try direct load
+        audio, orgnl_sr = torchaudio.load(audio_file)
+    except Exception as e:
+        print(f"Direct load failed: {e}. Trying ffmpeg conversion...")
+        try:
+            # Create a temp wav file
+            fd, temp_wav = tempfile.mkstemp(suffix='.wav')
+            os.close(fd)
+            
+            # ffmpeg -i input -ar 16000 -ac 1 output.wav -y
+            # We convert to 16k mono directly here
+            command = ['ffmpeg', '-i', audio_file, '-ar', '16000', '-ac', '1', '-y', temp_wav]
+            subprocess.run(command, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            
+            audio, orgnl_sr = torchaudio.load(temp_wav)
+            
+            # Cleanup
+            if os.path.exists(temp_wav):
+                os.remove(temp_wav)
+        except Exception as ffmpeg_e:
+            print(f"FFmpeg conversion failed: {ffmpeg_e}")
+            print("Ensure ffmpeg is installed and in your PATH.")
+            sys.exit(1)
+
+    # Resample if needed (if we used ffmpeg above, it's already 16k, but torchaudio.load might return original sr)
+    if orgnl_sr != 16000:
+        audio = torchaudio.functional.resample(audio, orgnl_sr, 16000)
+    
+    # Ensure mono (take first channel if multi-channel)
+    if audio.shape[0] > 1:
+        audio = audio[0, :].unsqueeze(0)
+    
+    return audio[0, :]
+
 def run_asr(audio_file, device):
 
     # Load audio file and resample to 16 kHz
-    audio, orgnl_sr = torchaudio.load(audio_file)
-    audio_rs = torchaudio.functional.resample(audio, orgnl_sr, 16000)[0, :]
-    audio_rs.to(device)
+    audio_rs = load_and_resample_16k(audio_file)
+    audio_rs = audio_rs.to(device)
 
     # Load in Whisper model that has been fine-tuned for verbatim speech transcription
     model_path = os.path.join(BASE_DIR, 'demo_models', 'asr')
@@ -84,8 +166,24 @@ def convert_word_to_framelevel(audio_file, df):
 
     # How long does the frame-level output need to be?
     df['end'] = df['end'] + 0.01
-    info = torchaudio.info(audio_file)
-    end = info.num_frames / info.sample_rate
+    
+    # Get audio duration - use ffprobe for robust format support
+    try:
+        info = torchaudio.info(audio_file)
+        end = info.num_frames / info.sample_rate
+    except Exception:
+        # Fallback: use ffprobe for webm/other formats
+        try:
+            result = subprocess.run(
+                ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+                 '-of', 'default=noprint_wrappers=1:nokey=1', audio_file],
+                capture_output=True, text=True, check=True
+            )
+            end = float(result.stdout.strip())
+        except Exception as e:
+            print(f"Could not determine audio duration: {e}")
+            # Fallback: use last word end time + buffer
+            end = df['end'].max() + 0.5
 
     # Initialize lists for frame-level predictions and embeddings (every 10 ms)
     frame_time = np.arange(0, end, 0.01).tolist()
@@ -110,8 +208,8 @@ def convert_word_to_framelevel(audio_file, df):
 def run_acoustic_based(audio_file, device):
 
     # Load audio file and resample to 16 kHz
-    audio, orgnl_sr = torchaudio.load(audio_file)
-    audio_rs = torchaudio.functional.resample(audio, orgnl_sr, 16000)[0, :]
+    audio_rs = load_and_resample_16k(audio_file)
+    
     feature_extractor = Wav2Vec2FeatureExtractor(feature_size=1,
                                                  sampling_rate=16000,
                                                  padding_value=0.0,
@@ -202,15 +300,18 @@ if __name__ == '__main__':
     # Setup log
     #setup_log(args.output_file.replace('.csv', '.log'))
 
+    # Convert audio to WAV format if needed (handles webm, mp3, ogg, etc.)
+    audio_file = convert_to_wav(args.audio_file)
+    
     # Get predictions
     text_df = None
     if args.modality == 'language' or args.modality == 'multimodal':
-        text_df = run_asr(args.audio_file, args.device)
+        text_df = run_asr(audio_file, args.device)
         if args.output_trans is not None: 
             text_df.to_csv(args.output_trans)
-        language_emb, preds = run_language_based(args.audio_file, text_df, args.device)
+        language_emb, preds = run_language_based(audio_file, text_df, args.device)
     if args.modality == 'acoustic' or args.modality == 'multimodal':
-        acoustic_emb, preds = run_acoustic_based(args.audio_file, args.device)
+        acoustic_emb, preds = run_acoustic_based(audio_file, args.device)
     if args.modality == 'multimodal':
         preds = run_multimodal(language_emb, acoustic_emb, args.device)
 
@@ -219,4 +320,7 @@ if __name__ == '__main__':
     pred_df['frame_time'] = [round(i * 0.02, 2) for i in range(pred_df.shape[0])]
     pred_df = pred_df.set_index('frame_time')
     pred_df.to_csv(args.output_file)
+    
+    # Cleanup temp files
+    cleanup_temp_wav()
 

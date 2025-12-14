@@ -1,4 +1,5 @@
 import os
+import sys
 import shutil
 import subprocess
 import pandas as pd
@@ -7,6 +8,12 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 app = FastAPI()
+
+# Get the directory where this script is located
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# Allowed audio formats
+ALLOWED_EXTENSIONS = {'.mp3', '.wav', '.webm'}
 
 # Allow CORS
 app.add_middleware(
@@ -26,23 +33,33 @@ async def health_check():
 async def get_frontend():
     """Serves the frontend HTML file."""
     try:
-        with open("client.html", "r") as f:
+        index_path = os.path.join(SCRIPT_DIR, "client.html")
+        with open(index_path, "r", encoding="utf-8") as f:
             return f.read()
     except FileNotFoundError:
         return "<h1>Error: client.html not found.</h1>"
 
 @app.post("/predict")
 def analyze_audio(file: UploadFile = File(...)):
-    temp_input = f"temp_in_{file.filename}"
-    temp_output = f"temp_out_{file.filename}.csv"
+    # Validate file extension
+    ext = os.path.splitext(file.filename)[1].lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        return JSONResponse(
+            content={"status": "error", "message": f"Unsupported format. Allowed: mp3, wav, webm"},
+            status_code=400
+        )
+    
+    temp_input = os.path.join(SCRIPT_DIR, f"temp_in_{file.filename}")
+    temp_output = os.path.join(SCRIPT_DIR, f"temp_out_{file.filename}.csv")
+    demo_script = os.path.join(SCRIPT_DIR, "demo.py")
     
     try:
         with open(temp_input, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
 
-        # 1. ADD '-u' flag to force unbuffered output
+        # Use sys.executable for cross-platform Python path
         command = [
-            "python3", "-u", "demo.py", 
+            sys.executable, "-u", demo_script, 
             "--audio_file", temp_input,
             "--output_file", temp_output,
             "--modality", "multimodal"
